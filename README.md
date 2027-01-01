@@ -1,0 +1,15 @@
+# Timetable Generator
+
+A small local web app that reads the supplied Jan–May 2027 Excel timetable and displays a weekly schedule by sheet and section. It follows the reference project's student flow: choose a timetable/section, view the schedule, and keep it easy to reopen.
+
+## Run
+
+Requires Go 1.22 or newer.
+
+```sh
+go run .
+```
+
+Open http://localhost:8080. The attached workbook is loaded by default from `data/TIME TABLE JAN_TO MAY_2027.xlsx`. Use **Upload another workbook** to load another `.xlsx` file.
+
+The workbook's section labels are read from the header rows. A class card shows the course entry and the detail (usually room or instructor) in the row beneath it. When a timetable cell contains slash-separated course alternatives, an Elective selector appears; choosing an option updates that slot and its matching room immediately. Choices are saved in the browser for that sheet and section.
