@@ -13,3 +13,7 @@ go run .
 Open http://localhost:8080. The attached workbook is loaded by default from `data/TIME TABLE JAN_TO MAY_2027.xlsx`. Use **Upload another workbook** to load another `.xlsx` file.
 
 The workbook's section labels are read from the header rows. A class card shows the course entry and the detail (usually room or instructor) in the row beneath it. When a timetable cell contains slash-separated course alternatives, an Elective selector appears; choosing an option updates that slot and its matching room immediately. Choices are saved in the browser for that sheet and section.
+
+## GitHub Pages
+
+The browser-only version is deployed at https://neon-electron.github.io/timetable-generator/. It supports adding timetable entries, editing subject display names, choosing electives from workbook alternatives, and downloading the timetable as a PNG. Browser edits are saved locally in that browser.

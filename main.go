@@ -198,9 +198,10 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 			choices := electiveChoices(subject)
 			rooms := []string{}
 			if len(choices) > 1 {
-				rooms = strings.Split(room, "/")
-				for i := range rooms {
-					rooms[i] = strings.TrimSpace(rooms[i])
+				for _, part := range strings.Split(room, "/") {
+					if value := strings.TrimSpace(part); value != "" {
+						rooms = append(rooms, value)
+					}
 				}
 				if len(rooms) != len(choices) {
 					rooms = nil
@@ -268,20 +269,24 @@ func isOne(s string) bool {
 	return err == nil && n == 1
 }
 func electiveChoices(s string) []string {
-	parts := strings.Split(s, "/")
-	if len(parts) < 2 {
-		return nil
-	}
-	for i := range parts {
-		parts[i] = strings.TrimSpace(parts[i])
-		if len(parts[i]) < 3 {
+	parts := []string{}
+	for _, raw := range strings.Split(s, "/") {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			continue
+		}
+		if len(part) < 2 {
 			return nil
 		}
-		for _, r := range parts[i] {
+		for _, r := range part {
 			if !((r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '(' || r == ')') {
 				return nil
 			}
 		}
+		parts = append(parts, part)
+	}
+	if len(parts) < 2 {
+		return nil
 	}
 	return parts
 }
