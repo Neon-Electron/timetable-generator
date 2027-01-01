@@ -26,6 +26,7 @@ function choices(s){const a=courseList(s);return a.length>1?a:null}
 function singleCourse(s){const a=courseList(s);return a.length===1?a[0]:''}
 function lectureColumn(rows,label){const r=rows.findIndex(row=>row.some(v=>clean(v).toUpperCase()==='LECTURE'));if(r<0)return -1;let best=-1,bestLen=0;rows[r].forEach((v,c)=>{let code=clean(v).split('-')[0];if(code&&label.toUpperCase().startsWith(code.toUpperCase())&&code.length>bestLen){best=c;bestLen=code.length}});return best}
 function tutorialColumns(rows,label,pickCol){const tr=rows.findIndex(row=>row.some(v=>clean(v).toUpperCase()==='TUTORIAL')),lr=rows.findIndex(row=>row.some(v=>clean(v).toUpperCase()==='LECTURE')),lc=lectureColumn(rows,label);if(tr<0||lr<0||lc<0)return[pickCol];const root=clean(rows[lr][lc]).split('-')[0].toUpperCase(),cols=(rows[tr]||[]).map((v,c)=>({v:clean(v).toUpperCase(),c})).filter(x=>x.v.startsWith(root)).map(x=>x.c);if(!cols.includes(pickCol))cols.unshift(pickCol);return[pickCol,...cols.filter(c=>c!==pickCol)]}
+function mergedAcrossBatches(merges,ri,sourceCol,selectedCol,groupCols){return merges.some(m=>ri>=m.s.r&&ri<=m.e.r&&sourceCol>=m.s.c&&sourceCol<=m.e.c&&selectedCol>=m.s.c&&selectedCol<=m.e.c&&groupCols.filter(c=>c>=m.s.c&&c<=m.e.c).length>1)}
 function courseFamily(code){return String(code||'').match(/^[A-Z]{2,5}/i)?.[0].toUpperCase()||''}
 function slotElectives(rows,ri,cols){const variants=new Map();for(const col of cols){const raw=String((rows[ri]||[])[col]??'').trim(),first=raw.split(/\r?\n/)[0],many=choices(first),options=many||[singleCourse(first)].filter(Boolean);if(!options.length)continue;const room=clean((rows[ri+1]||[])[col]),rooms=many&&room?room.split('/').map(x=>x.trim()):[];options.forEach((code,i)=>{const key=baseChoice(code);if(!variants.has(key))variants.set(key,{code,room:rooms[i]||room,col,explicit:!!many})})}const all=[...variants.values()],explicit=all.filter(x=>x.explicit);if(explicit.length){const families=new Set(explicit.map(x=>courseFamily(x.code)));return all.filter(x=>x.explicit||families.has(courseFamily(x.code)))}const counts=new Map();for(const x of all){const family=courseFamily(x.code);counts.set(family,(counts.get(family)||0)+1)}let family='',max=0;for(const [name,count] of counts)if(count>max){family=name;max=count}return max>1?all.filter(x=>courseFamily(x.code)===family):[]}
 function isLecture(s){return s.split(/[·\r\n]/,1)[0].split('/').some(x=>x.trim().toUpperCase().endsWith('L'))}
@@ -35,7 +36,7 @@ function isLabContinuation(s){return /^LAB(?:$|[\s(0-9-])/i.test(String(s||'').t
 function copyLab(target,source){target.subject=source.subject;target.subjectName=source.subjectName;target.options=source.options;target.rooms=source.rooms;target.room=source.room;target.continuedPractical=true}
 function generate(){
  if(!sections.length){status.textContent='Select a group first.';return false}
- const pick=sections[+section.value],rows=rowsFor(sheet.value),start=rows.findIndex(r=>Number(r[1])===1);
+ const pick=sections[+section.value],rows=rowsFor(sheet.value),merges=wb.Sheets[sheet.value]?.['!merges']||[],start=rows.findIndex(r=>Number(r[1])===1);
  if(start<0){status.textContent='Could not find the first timetable period.';return false}
  const lc=lectureColumn(rows,pick.label),groupCols=tutorialColumns(rows,pick.label,pick.col),times=[],events=[],days=['Monday','Tuesday','Wednesday','Thursday','Friday'];
  for(let d=0;d<5;d++){
@@ -43,15 +44,15 @@ function generate(){
   for(let i=0;i<14;i++){
    const ri=start+d*28+i*2,row=rows[ri]||[],tc=sheet.value.toUpperCase().includes('PG')?2:3;
    if(d===0)times[i]=timeText(row[tc]);
-   const raw=String(row[pick.col]??'').trim(),ownRaw=clean(raw),variants=slotElectives(rows,ri,groupCols),groupContinuation=groupCols.some(c=>isLabContinuation((rows[ri]||[])[c]));
-   let own=makeEvent(rows,ri,pick.col,days[d],times[i],lc===pick.col),hasOptions=variants.length>1;if(hasOptions&&own&&!variants.some(x=>baseChoice(x.code)===baseChoice(own.subject)))hasOptions=false;
-   if(hasOptions){const options=variants.map(x=>x.code),rooms=variants.map(x=>x.room||'');if(!own)own={day:days[d],time:times[i],id:'class:'+days[d]+'|'+times[i]+'|'+pick.col,sharedLecture:groupCols.includes(lc)};own.subject=options[0];own.subjectName='';own.room=rooms[0];own.options=options;own.rooms=rooms;previousGroupLab=isPractical(own)?own:null}
+   const raw=String(row[pick.col]??'').trim(),ownRaw=clean(raw),variants=slotElectives(rows,ri,groupCols),groupContinuation=isLabContinuation(raw);
+   let own=makeEvent(rows,ri,pick.col,days[d],times[i],mergedAcrossBatches(merges,ri,pick.col,pick.col,groupCols)),hasOptions=variants.length>1;if(hasOptions&&own&&!variants.some(x=>baseChoice(x.code)===baseChoice(own.subject)))hasOptions=false;
+   if(hasOptions){const options=variants.map(x=>x.code),rooms=variants.map(x=>x.room||'');if(!own)own={day:days[d],time:times[i],id:'class:'+days[d]+'|'+times[i]+'|'+pick.col,sharedLecture:false};own.subject=options[0];own.subjectName='';own.room=rooms[0];own.options=options;own.rooms=rooms;previousGroupLab=isPractical(own)?own:null}
    else if(own&&isLabContinuation(ownRaw)&&previousGroupLab)copyLab(own,previousGroupLab);
    else if(!own&&groupContinuation&&previousGroupLab){own={...previousGroupLab,day:days[d],time:times[i],id:'class:'+days[d]+'|'+times[i]+'|'+pick.col,sharedLecture:false,continuedPractical:true}}
    else if(own&&isPractical(own))previousGroupLab=own;
    else previousGroupLab=null;
    if(own)events.push(own);
-   if(lc>=0&&lc!==pick.col&&!(groupCols.includes(lc)&&(hasOptions||groupContinuation))){
+   if(lc>=0&&lc!==pick.col&&mergedAcrossBatches(merges,ri,lc,pick.col,groupCols)){
     const sharedRaw=clean(row[lc]),shared=makeEvent(rows,ri,lc,days[d],times[i],true);
     if(shared){if(isLabContinuation(sharedRaw)&&previousSharedLab)copyLab(shared,previousSharedLab);else if(isPractical(shared))previousSharedLab=shared;else previousSharedLab=null;events.push(shared)}else previousSharedLab=null;
    }

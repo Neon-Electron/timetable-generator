@@ -20,6 +20,12 @@ type section struct {
 	Label string `json:"label"`
 	Col   int    `json:"col"`
 }
+type mergeRange struct {
+	startRow int
+	endRow   int
+	startCol int
+	endCol   int
+}
 type event struct {
 	Day           string   `json:"day"`
 	Time          string   `json:"time"`
@@ -166,6 +172,11 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	mergedCells, err := worksheetMergeRanges(f, sheet)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	if col < 1 {
 		http.Error(w, "choose a section", 400)
 		return
@@ -208,7 +219,8 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 			if col <= len(row) {
 				rawSubject = clean(row[col-1])
 			}
-			lesson, hasLesson := lessonAt(rows, ridx, col, dayNames[day], times[slot], lectureCol == col)
+			ownShared := mergedAcrossBatches(mergedCells, ridx+1, col, col, groupCols)
+			lesson, hasLesson := lessonAt(rows, ridx, col, dayNames[day], times[slot], ownShared)
 			variants := slotElectives(rows, ridx, groupCols)
 			hasOptions := len(variants) > 1
 			if hasOptions && hasLesson {
@@ -223,16 +235,10 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 					hasOptions = false
 				}
 			}
-			groupContinuation := false
-			for _, groupCol := range groupCols {
-				if groupCol <= len(row) && isLabContinuation(clean(row[groupCol-1])) {
-					groupContinuation = true
-					break
-				}
-			}
+			groupContinuation := isLabContinuation(rawSubject)
 			if hasOptions {
 				if !hasLesson {
-					lesson = event{Day: dayNames[day], Time: times[slot], SharedLecture: containsColumn(groupCols, lectureCol)}
+					lesson = event{Day: dayNames[day], Time: times[slot]}
 					hasLesson = true
 				}
 				lesson.Options = make([]string, len(variants))
@@ -263,8 +269,7 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 			if hasLesson {
 				events = append(events, lesson)
 			}
-			groupHasParent := containsColumn(groupCols, lectureCol)
-			if lectureCol > 0 && lectureCol != col && lectureCol <= len(row) && !(groupHasParent && (hasOptions || groupContinuation)) {
+			if lectureCol > 0 && lectureCol != col && lectureCol <= len(row) && mergedAcrossBatches(mergedCells, ridx+1, lectureCol, col, groupCols) {
 				sharedRaw := clean(row[lectureCol-1])
 				if lesson, ok := lessonAt(rows, ridx, lectureCol, dayNames[day], times[slot], true); ok {
 					if isLabContinuation(sharedRaw) && previousSharedLab != nil {
@@ -357,9 +362,36 @@ func tutorialColumns(rows [][]string, label string, selectedCol, lectureCol int)
 	}
 	return cols
 }
-func containsColumn(columns []int, target int) bool {
-	for _, col := range columns {
-		if col == target {
+func worksheetMergeRanges(f *excelize.File, sheet string) ([]mergeRange, error) {
+	cells, err := f.GetMergeCells(sheet)
+	if err != nil {
+		return nil, err
+	}
+	ranges := make([]mergeRange, 0, len(cells))
+	for _, cell := range cells {
+		startCol, startRow, startErr := excelize.CellNameToCoordinates(cell.GetStartAxis())
+		endCol, endRow, endErr := excelize.CellNameToCoordinates(cell.GetEndAxis())
+		if startErr != nil || endErr != nil {
+			continue
+		}
+		ranges = append(ranges, mergeRange{startRow: startRow, endRow: endRow, startCol: startCol, endCol: endCol})
+	}
+	return ranges, nil
+}
+func mergedAcrossBatches(ranges []mergeRange, row, sourceCol, selectedCol int, groupCols []int) bool {
+	for _, merged := range ranges {
+		if row < merged.startRow || row > merged.endRow ||
+			sourceCol < merged.startCol || sourceCol > merged.endCol ||
+			selectedCol < merged.startCol || selectedCol > merged.endCol {
+			continue
+		}
+		covered := 0
+		for _, groupCol := range groupCols {
+			if groupCol >= merged.startCol && groupCol <= merged.endCol {
+				covered++
+			}
+		}
+		if covered > 1 {
 			return true
 		}
 	}
