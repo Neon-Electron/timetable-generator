@@ -211,6 +211,18 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 			lesson, hasLesson := lessonAt(rows, ridx, col, dayNames[day], times[slot], lectureCol == col)
 			variants := slotElectives(rows, ridx, groupCols)
 			hasOptions := len(variants) > 1
+			if hasOptions && hasLesson {
+				matches := false
+				for _, option := range variants {
+					if baseElective(option.Code) == baseElective(lesson.Subject) {
+						matches = true
+						break
+					}
+				}
+				if !matches {
+					hasOptions = false
+				}
+			}
 			groupContinuation := false
 			for _, groupCol := range groupCols {
 				if groupCol <= len(row) && isLabContinuation(clean(row[groupCol-1])) {
@@ -355,9 +367,20 @@ func containsColumn(columns []int, target int) bool {
 }
 
 type electiveOption struct {
-	Code string
-	Room string
-	Col  int
+	Code     string
+	Room     string
+	Col      int
+	Explicit bool
+}
+
+func courseFamily(code string) string {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	for i, r := range code {
+		if r < 'A' || r > 'Z' {
+			return code[:i]
+		}
+	}
+	return code
 }
 
 func slotElectives(rows [][]string, row int, cols []int) []electiveOption {
@@ -369,6 +392,7 @@ func slotElectives(rows [][]string, row int, cols []int) []electiveOption {
 		}
 		first := firstLine(strings.TrimSpace(rows[row][col-1]))
 		codes := electiveChoices(first)
+		explicit := len(codes) > 1
 		if len(codes) == 0 {
 			if single := courseCodes(first); len(single) == 1 {
 				codes = single
@@ -396,11 +420,45 @@ func slotElectives(rows [][]string, row int, cols []int) []electiveOption {
 			if i < len(rooms) && len(rooms) == len(codes) {
 				optionRoom = rooms[i]
 			}
-			options = append(options, electiveOption{Code: code, Room: optionRoom, Col: col})
+			options = append(options, electiveOption{Code: code, Room: optionRoom, Col: col, Explicit: explicit})
 			seen[key] = true
 		}
 	}
-	return options
+	explicitFamilies := map[string]bool{}
+	for _, option := range options {
+		if option.Explicit {
+			explicitFamilies[courseFamily(option.Code)] = true
+		}
+	}
+	if len(explicitFamilies) > 0 {
+		filtered := []electiveOption{}
+		for _, option := range options {
+			if option.Explicit || explicitFamilies[courseFamily(option.Code)] {
+				filtered = append(filtered, option)
+			}
+		}
+		return filtered
+	}
+	counts := map[string]int{}
+	for _, option := range options {
+		counts[courseFamily(option.Code)]++
+	}
+	family, max := "", 0
+	for name, count := range counts {
+		if count > max {
+			family, max = name, count
+		}
+	}
+	if max < 2 {
+		return nil
+	}
+	filtered := []electiveOption{}
+	for _, option := range options {
+		if courseFamily(option.Code) == family {
+			filtered = append(filtered, option)
+		}
+	}
+	return filtered
 }
 func findLectureColumn(rows [][]string, section string) int {
 	lectureRow := -1
