@@ -12,8 +12,8 @@ go run .
 
 Open http://localhost:8080. The bundled workbook is loaded from `data/TIME TABLE JAN_TO MAY_2027.xlsx`.
 
-The workbook's class/tutorial labels are read from its headers. Each selection combines shared classes with the selected group's timetable. Elective choices come from the selected tutorial group's related group columns, including slash-separated options. Practical cells show their course code and lab details; following `LAB` periods repeat the practical entry.
+The workbook's class/tutorial labels are read from its headers. Each selection combines shared classes with the selected group's timetable. Elective choices from related tutorial group columns appear in one checkbox list. Select any number; matching timetable slots update together. Practical cells show their course code and lab details; following `LAB` periods repeat the practical entry.
 
 ## GitHub Pages
 
-The browser-only version is deployed at https://neon-electron.github.io/timetable-generator/. It supports searchable group selection, shared lectures, click-to-edit timetable cells, subject names, and PNG download. Elective radio choices come from the selected group's workbook entries and update matching lecture and practical slots. Browser edits are saved locally.
+The browser-only version is deployed at https://neon-electron.github.io/timetable-generator/. It supports searchable group selection, shared lectures, click-to-edit timetable cells, subject names, and PNG download. One checkbox list lets you choose multiple electives and updates matching lecture and practical slots. Browser edits are saved locally.
