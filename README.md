@@ -12,7 +12,7 @@ go run .
 
 Open http://localhost:8080. The bundled workbook is loaded from `data/TIME TABLE JAN_TO MAY_2027.xlsx`.
 
-The workbook's class/tutorial labels are read from its headers. Each selection combines shared lectures with the selected group's batch timetable. Slash-separated course alternatives in that group become elective choices. Practical cells show their course code and lab details; following `LAB` periods repeat the practical entry.
+The workbook's class/tutorial labels are read from its headers. Each selection combines shared classes with the selected group's timetable. Elective choices come from the selected tutorial group's related group columns, including slash-separated options. Practical cells show their course code and lab details; following `LAB` periods repeat the practical entry.
 
 ## GitHub Pages
 

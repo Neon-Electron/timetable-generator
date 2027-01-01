@@ -39,7 +39,7 @@ type schedule struct {
 }
 
 var codeLike = regexp.MustCompile(`^[0-9][A-Z0-9 ,/&-]{1,30}$`)
-var courseCode = regexp.MustCompile(`^[A-Z0-9-]+$`)
+var courseToken = regexp.MustCompile(`(?i)[A-Z]{2,5}[0-9]{3,4}[LPT]?|\b[0-9]{3,4}[LPT]\b`)
 var page = template.Must(template.New("page").Parse(indexHTML))
 
 func main() {
@@ -187,8 +187,10 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	times := make([]string, 14)
 	events := []event{}
+	groupCols := tutorialColumns(rows, r.URL.Query().Get("section"), col, lectureCol)
 	for day := 0; day < 5; day++ {
-		var previousLab *event
+		var previousGroupLab *event
+		var previousSharedLab *event
 		for slot := 0; slot < 14; slot++ {
 			ridx := start + day*28 + slot*2
 			if ridx >= len(rows) {
@@ -202,30 +204,69 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 			if day == 0 && timeCol <= len(row) {
 				times[slot] = clean(row[timeCol-1])
 			}
-			ownLecture := lectureCol == col && col <= len(row) && isLectureSubject(clean(row[col-1]))
-			if lesson, ok := lessonAt(rows, ridx, col, dayNames[day], times[slot], ownLecture); ok {
-				rawSubject := ""
-				if col <= len(row) {
-					rawSubject = clean(row[col-1])
-				}
-				if isLabContinuation(rawSubject) && previousLab != nil {
-					lesson.Subject, lesson.SubjectName, lesson.Room = previousLab.Subject, previousLab.SubjectName, previousLab.Room
-					lesson.Options, lesson.Rooms = previousLab.Options, previousLab.Rooms
-					lesson.ContinuedLab = true
-				} else if isPracticalLesson(lesson) {
-					previousLab = &lesson
-				} else {
-					previousLab = nil
-				}
-				events = append(events, lesson)
-			} else {
-				previousLab = nil
+			rawSubject := ""
+			if col <= len(row) {
+				rawSubject = clean(row[col-1])
 			}
-			if lectureCol > 0 && lectureCol != col && lectureCol <= len(row) {
-				if isLectureSubject(clean(row[lectureCol-1])) {
-					if lesson, ok := lessonAt(rows, ridx, lectureCol, dayNames[day], times[slot], true); ok {
-						events = append(events, lesson)
+			lesson, hasLesson := lessonAt(rows, ridx, col, dayNames[day], times[slot], lectureCol == col)
+			variants := slotElectives(rows, ridx, groupCols)
+			hasOptions := len(variants) > 1
+			groupContinuation := false
+			for _, groupCol := range groupCols {
+				if groupCol <= len(row) && isLabContinuation(clean(row[groupCol-1])) {
+					groupContinuation = true
+					break
+				}
+			}
+			if hasOptions {
+				if !hasLesson {
+					lesson = event{Day: dayNames[day], Time: times[slot], SharedLecture: containsColumn(groupCols, lectureCol)}
+					hasLesson = true
+				}
+				lesson.Options = make([]string, len(variants))
+				lesson.Rooms = make([]string, len(variants))
+				for i, option := range variants {
+					lesson.Options[i], lesson.Rooms[i] = option.Code, option.Room
+				}
+				lesson.Subject, lesson.SubjectName, lesson.Room = lesson.Options[0], "", lesson.Rooms[0]
+				if isPracticalLesson(lesson) {
+					previousGroupLab = &lesson
+				} else {
+					previousGroupLab = nil
+				}
+			} else if hasLesson && isLabContinuation(rawSubject) && previousGroupLab != nil {
+				lesson.Subject, lesson.SubjectName, lesson.Room = previousGroupLab.Subject, previousGroupLab.SubjectName, previousGroupLab.Room
+				lesson.Options, lesson.Rooms, lesson.ContinuedLab = previousGroupLab.Options, previousGroupLab.Rooms, true
+			} else if !hasLesson && groupContinuation && previousGroupLab != nil {
+				lesson = *previousGroupLab
+				lesson.Day, lesson.Time, lesson.SharedLecture, lesson.ContinuedLab = dayNames[day], times[slot], false, true
+				lesson.Options = append([]string(nil), previousGroupLab.Options...)
+				lesson.Rooms = append([]string(nil), previousGroupLab.Rooms...)
+				hasLesson = true
+			} else if hasLesson && isPracticalLesson(lesson) {
+				previousGroupLab = &lesson
+			} else {
+				previousGroupLab = nil
+			}
+			if hasLesson {
+				events = append(events, lesson)
+			}
+			groupHasParent := containsColumn(groupCols, lectureCol)
+			if lectureCol > 0 && lectureCol != col && lectureCol <= len(row) && !(groupHasParent && (hasOptions || groupContinuation)) {
+				sharedRaw := clean(row[lectureCol-1])
+				if lesson, ok := lessonAt(rows, ridx, lectureCol, dayNames[day], times[slot], true); ok {
+					if isLabContinuation(sharedRaw) && previousSharedLab != nil {
+						lesson.Subject, lesson.SubjectName, lesson.Room = previousSharedLab.Subject, previousSharedLab.SubjectName, previousSharedLab.Room
+						lesson.Options, lesson.Rooms = previousSharedLab.Options, previousSharedLab.Rooms
+						lesson.ContinuedLab = true
+					} else if isPracticalLesson(lesson) {
+						previousSharedLab = &lesson
+					} else {
+						previousSharedLab = nil
 					}
+					events = append(events, lesson)
+				} else {
+					previousSharedLab = nil
 				}
 			}
 		}
@@ -245,24 +286,121 @@ func isOne(s string) bool {
 	return err == nil && n == 1
 }
 func electiveChoices(s string) []string {
-	parts := []string{}
-	for _, raw := range strings.Split(s, "/") {
-		part := strings.TrimSpace(raw)
-		if part == "" {
-			continue
-		}
-		if strings.EqualFold(part, "PAID ELECTIVE") || strings.EqualFold(part, "ELECTIVE") {
-			continue
-		}
-		if len(part) < 3 || !courseCode.MatchString(strings.ToUpper(part)) || !strings.ContainsAny(part, "0123456789") {
-			return nil
-		}
-		parts = append(parts, part)
-	}
+	parts := courseCodes(s)
 	if len(parts) < 2 {
 		return nil
 	}
 	return parts
+}
+func courseCodes(s string) []string {
+	parts := []string{}
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(s, "/") {
+		part := strings.TrimSpace(raw)
+		if part == "" || strings.EqualFold(part, "PAID ELECTIVE") || strings.EqualFold(part, "ELECTIVE") {
+			continue
+		}
+		matches := courseToken.FindAllString(part, -1)
+		if len(matches) == 0 {
+			return nil
+		}
+		for _, code := range matches {
+			key := strings.ToUpper(code)
+			if !seen[key] {
+				parts = append(parts, code)
+				seen[key] = true
+			}
+		}
+	}
+	return parts
+}
+func baseElective(code string) string {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if len(code) > 0 && strings.ContainsRune("LPT", rune(code[len(code)-1])) {
+		return code[:len(code)-1]
+	}
+	return code
+}
+func tutorialColumns(rows [][]string, label string, selectedCol, lectureCol int) []int {
+	tutorialRow, lectureRow := -1, -1
+	for i, row := range rows {
+		for _, value := range row {
+			if strings.EqualFold(strings.TrimSpace(value), "TUTORIAL") {
+				tutorialRow = i
+			}
+			if strings.EqualFold(strings.TrimSpace(value), "LECTURE") {
+				lectureRow = i
+			}
+		}
+	}
+	if tutorialRow < 0 || lectureRow < 0 || lectureCol < 1 || lectureCol > len(rows[lectureRow]) {
+		return []int{selectedCol}
+	}
+	root := strings.TrimSpace(strings.Split(rows[lectureRow][lectureCol-1], "-")[0])
+	cols := []int{selectedCol}
+	for c, value := range rows[tutorialRow] {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(value)), strings.ToUpper(root)) && c+1 != selectedCol {
+			cols = append(cols, c+1)
+		}
+	}
+	return cols
+}
+func containsColumn(columns []int, target int) bool {
+	for _, col := range columns {
+		if col == target {
+			return true
+		}
+	}
+	return false
+}
+
+type electiveOption struct {
+	Code string
+	Room string
+	Col  int
+}
+
+func slotElectives(rows [][]string, row int, cols []int) []electiveOption {
+	options := []electiveOption{}
+	seen := map[string]bool{}
+	for _, col := range cols {
+		if row >= len(rows) || col < 1 || col > len(rows[row]) {
+			continue
+		}
+		first := firstLine(strings.TrimSpace(rows[row][col-1]))
+		codes := electiveChoices(first)
+		if len(codes) == 0 {
+			if single := courseCodes(first); len(single) == 1 {
+				codes = single
+			}
+		}
+		if len(codes) == 0 {
+			continue
+		}
+		room := ""
+		if row+1 < len(rows) && col <= len(rows[row+1]) {
+			room = clean(rows[row+1][col-1])
+		}
+		rooms := []string{}
+		if len(codes) > 1 && room != "" {
+			for _, value := range strings.Split(room, "/") {
+				rooms = append(rooms, strings.TrimSpace(value))
+			}
+		}
+		for i, code := range codes {
+			key := baseElective(code)
+			if seen[key] {
+				continue
+			}
+			optionRoom := room
+			if i < len(rooms) && len(rooms) == len(codes) {
+				optionRoom = rooms[i]
+			}
+			options = append(options, electiveOption{Code: code, Room: optionRoom, Col: col})
+			seen[key] = true
+		}
+	}
+	return options
 }
 func findLectureColumn(rows [][]string, section string) int {
 	lectureRow := -1
@@ -291,15 +429,6 @@ func findLectureColumn(rows [][]string, section string) int {
 		}
 	}
 	return bestCol
-}
-func isLectureSubject(s string) bool {
-	for _, part := range strings.Split(firstLine(s), "/") {
-		part = strings.TrimSpace(part)
-		if len(part) > 0 && strings.HasSuffix(strings.ToUpper(part), "L") {
-			return true
-		}
-	}
-	return false
 }
 func isPracticalLesson(e event) bool {
 	if strings.HasSuffix(strings.ToUpper(strings.TrimSpace(e.Subject)), "P") {
@@ -378,7 +507,7 @@ const sheet=document.querySelector('#sheet'),section=document.querySelector('#se
 async function loadSheets(){const r=await fetch('/api/sheets');if(!r.ok)throw new Error(await r.text());const names=await r.json();sheet.innerHTML=names.map(n=>'<option>'+esc(n)+'</option>').join('');await loadSections()}
 async function loadSections(){const r=await fetch('/api/sections?sheet='+encodeURIComponent(sheet.value));sections=await r.json();section.innerHTML=sections.map((x,i)=>'<option value="'+i+'">'+esc(x.label)+' — column '+x.col+'</option>').join('');if(!sections.length)status.textContent='No section headers found on this sheet.';else{status.textContent='';await generate()}}
 async function generate(){if(!sections.length)return;const s=sections[+section.value]||sections[0];const r=await fetch('/api/timetable?sheet='+encodeURIComponent(sheet.value)+'&section='+encodeURIComponent(s.label)+'&col='+s.col);if(!r.ok){status.textContent=await r.text();return}render(await r.json())}
-function render(data){lastData=data;const days=['Monday','Tuesday','Wednesday','Thursday','Friday'];const map=new Map();for(const e of data.events){const key=e.day+'|'+e.time;if(!map.has(key))map.set(key,[]);map.get(key).push(e)}const prefix='tt-elective:'+data.sheet+':'+data.section+':';let html='<div class="head">TIME</div>'+days.map(d=>'<div class="head">'+d.toUpperCase()+'</div>').join('');for(const t of data.times){html+='<div class="hour">'+esc(t)+'</div>';for(const d of days){const list=map.get(d+'|'+t)||[];let content=list.length?'':'<span class="empty">—</span>';for(let n=0;n<list.length;n++){const e=list[n],key=d+'|'+t+'|'+n;let subject=e.subject,room=e.room||'',picker='';if(e.options&&e.options.length>1){const raw=Number(localStorage.getItem(prefix+key)||'0');const index=Math.max(0,Math.min(e.options.length-1,raw));subject=e.options[index];room=(e.rooms&&e.rooms[index])||room;picker='<label class="elective-label">ELECTIVE<select class="elective" data-choice-key="'+esc(prefix+key)+'">'+e.options.map((x,i)=>'<option value="'+i+'"'+(i===index?' selected':'')+'>'+esc(x)+'</option>').join('')+'</select></label>'}content+='<div class="event">'+(e.sharedLecture?'<small>SHARED LECTURE</small>':'')+picker+'<strong>'+esc(e.subjectName||subject)+'</strong>'+(e.subjectName?'<div class="room">'+esc(subject)+'</div>':'')+(room?'<div class="room">'+esc(room)+'</div>':'')+'</div>'}html+='<div class="cell">'+content+'</div>'}}grid.innerHTML=html}
+function render(data){lastData=data;const days=['Monday','Tuesday','Wednesday','Thursday','Friday'];const map=new Map();for(const e of data.events){const key=e.day+'|'+e.time;if(!map.has(key))map.set(key,[]);map.get(key).push(e)}const prefix='tt-elective:'+data.sheet+':'+data.section+':';let html='<div class="head">TIME</div>'+days.map(d=>'<div class="head">'+d.toUpperCase()+'</div>').join('');for(const t of data.times){html+='<div class="hour">'+esc(t)+'</div>';for(const d of days){const list=map.get(d+'|'+t)||[];let content=list.length?'':'<span class="empty">—</span>';for(let n=0;n<list.length;n++){const e=list[n],key=d+'|'+t+'|'+n;let subject=e.subject,room=e.room||'',picker='';if(e.options&&e.options.length>1){const raw=Number(localStorage.getItem(prefix+key)||'0');const index=Math.max(0,Math.min(e.options.length-1,raw));subject=e.options[index];room=(e.rooms&&e.rooms[index])||room;picker='<label class="elective-label">ELECTIVE<select class="elective" data-choice-key="'+esc(prefix+key)+'">'+e.options.map((x,i)=>'<option value="'+i+'"'+(i===index?' selected':'')+'>'+esc(x)+'</option>').join('')+'</select></label>'}const kind=/P$/i.test(subject)?'PRACTICAL':/T$/i.test(subject)?'TUTORIAL':'LECTURE';content+='<div class="event">'+(e.continuedPractical?'<small>PRACTICAL · LAB CONTINUED</small>':(e.sharedLecture?'<small>SHARED '+kind+'</small>':''))+picker+'<strong>'+esc(e.subjectName||subject)+'</strong>'+(e.subjectName?'<div class="room">'+esc(subject)+'</div>':'')+(room?'<div class="room">'+esc(room)+'</div>':'')+'</div>'}html+='<div class="cell">'+content+'</div>'}}grid.innerHTML=html}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 sheet.addEventListener('change',loadSections);section.addEventListener('change',generate);document.querySelector('#generate').addEventListener('click',generate);loadSheets().catch(e=>status.textContent=e.message);
 </script></body></html>`
