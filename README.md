@@ -17,3 +17,5 @@ The workbook's class/tut group labels are read from the tutorial headers. Each s
 ## GitHub Pages
 
 The browser-only version is deployed at https://neon-electron.github.io/timetable-generator/. It supports adding timetable entries, editing subject display names, choosing electives from workbook alternatives, and downloading the timetable as a PNG. Browser edits are saved locally in that browser.
+
+The Pages UI uses a class-group selection screen followed by a dedicated schedule view, based on the selection-to-schedule flow in [ACMTimeTable](https://github.com/Bhup-GitHUB/ACMTimeTable). Elective choices are presented as dropdowns above the timetable; each choice updates the corresponding schedule slot.
