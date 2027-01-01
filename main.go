@@ -279,7 +279,7 @@ func electiveChoices(s string) []string {
 			return nil
 		}
 		for _, r := range part {
-			if !((r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '(' || r == ')') {
+			if !((r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '(' || r == ')' || r == ' ') {
 				return nil
 			}
 		}
