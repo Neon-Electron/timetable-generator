@@ -23,12 +23,13 @@ type section struct {
 	Col   int    `json:"col"`
 }
 type event struct {
-	Day     string   `json:"day"`
-	Time    string   `json:"time"`
-	Subject string   `json:"subject"`
-	Room    string   `json:"room,omitempty"`
-	Options []string `json:"options,omitempty"`
-	Rooms   []string `json:"rooms,omitempty"`
+	Day           string   `json:"day"`
+	Time          string   `json:"time"`
+	Subject       string   `json:"subject"`
+	Room          string   `json:"room,omitempty"`
+	Options       []string `json:"options,omitempty"`
+	Rooms         []string `json:"rooms,omitempty"`
+	SharedLecture bool     `json:"sharedLecture,omitempty"`
 }
 type schedule struct {
 	Sheet   string   `json:"sheet"`
@@ -96,8 +97,28 @@ func sectionsAPI(w http.ResponseWriter, r *http.Request) {
 			maxCol = len(row)
 		}
 	}
+	tutorialRow := -1
+	for r := 0; r < len(rows) && r < 10; r++ {
+		for _, value := range rows[r] {
+			if strings.EqualFold(strings.TrimSpace(value), "TUTORIAL") {
+				tutorialRow = r
+				break
+			}
+		}
+		if tutorialRow >= 0 {
+			break
+		}
+	}
 	sections := []section{}
 	for c := 5; c <= maxCol; c++ {
+		if tutorialRow >= 0 && c <= len(rows[tutorialRow]) {
+			label := strings.TrimSpace(rows[tutorialRow][c-1])
+			if label != "" && codeLike.MatchString(strings.ToUpper(label)) {
+				sections = append(sections, section{Label: label, Col: c})
+				continue
+			}
+			continue
+		}
 		parts := []string{}
 		for rr := 1; rr <= 10 && rr <= len(rows); rr++ {
 			if c <= len(rows[rr-1]) {
@@ -157,6 +178,7 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 	// The workbook stores each lesson and its room/teacher details on adjacent rows.
 	// A slot row has a serial number in column B and its start time in column D (C in PG).
 	dayNames := []string{"Monday", "Tuesday", "Wednesday", "Thursday", "Friday"}
+	lectureCol := findLectureColumn(rows, r.URL.Query().Get("section"))
 	start := -1
 	for i, row := range rows {
 		if len(row) > 1 && isOne(row[1]) {
@@ -184,39 +206,17 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 			if day == 0 && timeCol <= len(row) {
 				times[slot] = clean(row[timeCol-1])
 			}
-			if col > len(row) {
-				continue
+			ownLecture := lectureCol == col && col <= len(row) && isLectureSubject(clean(row[col-1]))
+			if lesson, ok := lessonAt(rows, ridx, col, dayNames[day], times[slot], ownLecture); ok {
+				events = append(events, lesson)
 			}
-			subject := clean(row[col-1])
-			if subject == "" {
-				continue
-			}
-			room := ""
-			if ridx+1 < len(rows) && col <= len(rows[ridx+1]) {
-				room = clean(rows[ridx+1][col-1])
-			}
-			choices := electiveChoices(subject)
-			rooms := []string{}
-			if len(choices) > 1 {
-				for _, part := range strings.Split(room, "/") {
-					if value := strings.TrimSpace(part); value != "" {
-						rooms = append(rooms, value)
+			if lectureCol > 0 && lectureCol != col && lectureCol <= len(row) {
+				if isLectureSubject(clean(row[lectureCol-1])) {
+					if lesson, ok := lessonAt(rows, ridx, lectureCol, dayNames[day], times[slot], true); ok {
+						events = append(events, lesson)
 					}
 				}
-				if len(rooms) != len(choices) {
-					rooms = nil
-				}
-				if len(rooms) > 0 {
-					room = rooms[0]
-				}
 			}
-			e := event{Day: dayNames[day], Time: times[slot], Subject: subject, Room: room}
-			if len(choices) > 1 {
-				e.Options = choices
-				e.Subject = choices[0]
-				e.Rooms = rooms
-			}
-			events = append(events, e)
 		}
 	}
 	jsonOut(w, schedule{Sheet: sheet, Section: r.URL.Query().Get("section"), Times: times, Events: events})
@@ -290,6 +290,78 @@ func electiveChoices(s string) []string {
 	}
 	return parts
 }
+func findLectureColumn(rows [][]string, section string) int {
+	lectureRow := -1
+	for i, row := range rows {
+		for _, value := range row {
+			if strings.EqualFold(strings.TrimSpace(value), "LECTURE") {
+				lectureRow = i
+				break
+			}
+		}
+		if lectureRow >= 0 {
+			break
+		}
+	}
+	if lectureRow < 0 || lectureRow >= len(rows) {
+		return 0
+	}
+	bestCol, bestLen := 0, 0
+	for col, value := range rows[lectureRow] {
+		code := strings.TrimSpace(value)
+		if i := strings.Index(code, "-"); i >= 0 {
+			code = code[:i]
+		}
+		if code != "" && strings.HasPrefix(strings.ToUpper(section), strings.ToUpper(code)) && len(code) > bestLen {
+			bestCol, bestLen = col+1, len(code)
+		}
+	}
+	return bestCol
+}
+func isLectureSubject(s string) bool {
+	for _, part := range strings.Split(s, "/") {
+		part = strings.TrimSpace(part)
+		if len(part) > 0 && strings.HasSuffix(strings.ToUpper(part), "L") {
+			return true
+		}
+	}
+	return false
+}
+func lessonAt(rows [][]string, row, col int, day, time string, shared bool) (event, bool) {
+	if row >= len(rows) || col < 1 || col > len(rows[row]) {
+		return event{}, false
+	}
+	subject := clean(rows[row][col-1])
+	if subject == "" {
+		return event{}, false
+	}
+	room := ""
+	if row+1 < len(rows) && col <= len(rows[row+1]) {
+		room = clean(rows[row+1][col-1])
+	}
+	choices := electiveChoices(subject)
+	rooms := []string{}
+	if len(choices) > 1 {
+		for _, part := range strings.Split(room, "/") {
+			if value := strings.TrimSpace(part); value != "" {
+				rooms = append(rooms, value)
+			}
+		}
+		if len(rooms) != len(choices) {
+			rooms = nil
+		}
+		if len(rooms) > 0 {
+			room = rooms[0]
+		}
+	}
+	e := event{Day: day, Time: time, Subject: subject, Room: room, SharedLecture: shared}
+	if len(choices) > 1 {
+		e.Subject = choices[0]
+		e.Options = choices
+		e.Rooms = rooms
+	}
+	return e, true
+}
 func jsonOut(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
@@ -298,13 +370,12 @@ func fail(w http.ResponseWriter, err error) { http.Error(w, fmt.Sprint(err), 500
 
 const indexHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Timetable Generator</title><style>
 :root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;color:#17202a;background:#f4f6f8}*{box-sizing:border-box}body{margin:0}.wrap{max-width:1120px;margin:0 auto;padding:36px 24px}.top{display:flex;justify-content:space-between;align-items:flex-start;gap:20px}.eyebrow{font-size:12px;letter-spacing:.13em;text-transform:uppercase;color:#556b7e;font-weight:700}h1{margin:7px 0 8px;font-size:34px;letter-spacing:-.04em}.sub{color:#5d6d7e;margin:0}.controls{display:grid;grid-template-columns:1fr 1fr auto;gap:12px;align-items:end;margin:26px 0 22px;padding:18px;background:#fff;border:1px solid #e3e8ec;border-radius:14px;box-shadow:0 8px 24px #1d34400a}label{display:block;font-size:12px;font-weight:700;color:#526271;margin:0 0 6px}select,input,button{font:inherit}select{width:100%;padding:11px 12px;border:1px solid #d6dee5;border-radius:9px;background:#fff;color:#182733}button,.upload label{border:0;background:#147d70;color:white;font-weight:700;padding:11px 16px;border-radius:9px;cursor:pointer}.upload{display:inline-flex;align-items:center;gap:9px;font-size:13px;color:#536474}.upload input{display:none}.status{min-height:24px;color:#a14d21;font-size:13px}.board{overflow:auto;background:#fff;border:1px solid #e1e7eb;border-radius:14px;box-shadow:0 8px 24px #1d34400a}.grid{min-width:820px;display:grid;grid-template-columns:90px repeat(5,minmax(142px,1fr))}.grid>div{padding:10px;border-right:1px solid #edf0f2;border-bottom:1px solid #edf0f2}.head{font-size:12px;font-weight:800;color:#43596b;background:#f8fafb}.hour{font-size:12px;font-weight:700;color:#5c6d7b;display:flex;align-items:center}.cell{min-height:74px}.event{border-radius:9px;background:#e6f4f1;border-left:3px solid #168779;padding:8px 9px;font-size:12px;line-height:1.35}.event strong{display:block;font-size:13px;color:#15564f}.elective-label{margin:0 0 5px;font-size:9px;letter-spacing:.08em;color:#287267}.elective{font-size:11px;padding:4px 5px;margin-top:3px;border-color:#b6d9d2}.room{margin-top:4px;color:#5d746f}.empty{color:#b2bcc3}.foot{margin-top:12px;color:#748391;font-size:12px}@media(max-width:700px){.wrap{padding:22px 14px}.top{display:block}h1{font-size:28px}.controls{grid-template-columns:1fr}.upload{margin-top:4px}}
-</style></head><body><main class="wrap"><div class="top"><div><div class="eyebrow">JAN — MAY 2027</div><h1>Timetable Generator</h1><p class="sub">Choose a sheet and section to view your weekly schedule.</p></div><div class="upload"><label for="file">Upload another workbook</label><input id="file" type="file" accept=".xlsx"></div></div><section class="controls"><div><label for="sheet">TIMETABLE</label><select id="sheet"></select></div><div><label for="section">SECTION / GROUP</label><select id="section"></select></div><button id="generate">Show schedule</button></section><div class="status" id="status"></div><section class="board"><div class="grid" id="grid"></div></section><p class="foot">Select a section code from the workbook header. Where the workbook lists course alternatives, choose one in the class card and the slot updates immediately.</p></main><script>
+</style></head><body><main class="wrap"><div class="top"><div><div class="eyebrow">JAN — MAY 2027</div><h1>Timetable Generator</h1><p class="sub">Choose a sheet and class group. Each schedule includes shared lectures and group classes.</p></div><div class="upload"><label for="file">Upload another workbook</label><input id="file" type="file" accept=".xlsx"></div></div><section class="controls"><div><label for="sheet">TIMETABLE</label><select id="sheet"></select></div><div><label for="section">CLASS / TUTORIAL GROUP</label><select id="section"></select></div><button id="generate">Show schedule</button></section><div class="status" id="status"></div><section class="board"><div class="grid" id="grid"></div></section><p class="foot">Select a class/tutorial code from the workbook header. Shared lecture periods appear with the group’s batch classes. Where the workbook lists course alternatives, choose one in the class card and the slot updates immediately.</p></main><script>
 const sheet=document.querySelector('#sheet'),section=document.querySelector('#section'),grid=document.querySelector('#grid'),status=document.querySelector('#status');let sections=[],lastData=null;
 async function loadSheets(){const r=await fetch('/api/sheets');if(!r.ok)throw new Error(await r.text());const names=await r.json();sheet.innerHTML=names.map(n=>'<option>'+esc(n)+'</option>').join('');await loadSections()}
 async function loadSections(){const r=await fetch('/api/sections?sheet='+encodeURIComponent(sheet.value));sections=await r.json();section.innerHTML=sections.map((x,i)=>'<option value="'+i+'">'+esc(x.label)+' — column '+x.col+'</option>').join('');if(!sections.length)status.textContent='No section headers found on this sheet.';else{status.textContent='';await generate()}}
 async function generate(){if(!sections.length)return;const s=sections[+section.value]||sections[0];const r=await fetch('/api/timetable?sheet='+encodeURIComponent(sheet.value)+'&section='+encodeURIComponent(s.label)+'&col='+s.col);if(!r.ok){status.textContent=await r.text();return}render(await r.json())}
-function render(data){lastData=data;const days=['Monday','Tuesday','Wednesday','Thursday','Friday'];const map=new Map(data.events.map(e=>[e.day+'|'+e.time,e]));const allTimes=data.times;const prefix='tt-elective:'+data.sheet+':'+data.section+':';let html='<div class="head">TIME</div>'+days.map(d=>'<div class="head">'+d.toUpperCase()+'</div>').join('');for(const t of [...new Set(allTimes)]){html+='<div class="hour">'+esc(t)+'</div>';for(const d of days){const e=map.get(d+'|'+t);let content='<span class="empty">—</span>';if(e){let subject=e.subject,room=e.room||'',picker='';if(e.options&&e.options.length>1){const key=d+'|'+t;const raw=Number(localStorage.getItem(prefix+key)||'0');const index=Math.max(0,Math.min(e.options.length-1,raw));subject=e.options[index];room=(e.rooms&&e.rooms[index])||room;picker='<label class="elective-label">ELECTIVE<select class="elective" data-choice-key="'+esc(prefix+key)+'" data-event-key="'+esc(key)+'">'+e.options.map((x,i)=>'<option value="'+i+'"'+(i===index?' selected':'')+'>'+esc(x)+'</option>').join('')+'</select></label>'}content='<div class="event">'+picker+'<strong>'+esc(subject)+'</strong>'+(room?'<div class="room">'+esc(room)+'</div>':'')+'</div>'}html+='<div class="cell">'+content+'</div>'}}grid.innerHTML=html}
-grid.addEventListener('change',e=>{if(e.target.matches('.elective')){localStorage.setItem(e.target.dataset.choiceKey,e.target.value);if(lastData)render(lastData)}});
+function render(data){lastData=data;const days=['Monday','Tuesday','Wednesday','Thursday','Friday'];const map=new Map();for(const e of data.events){const key=e.day+'|'+e.time;if(!map.has(key))map.set(key,[]);map.get(key).push(e)}const prefix='tt-elective:'+data.sheet+':'+data.section+':';let html='<div class="head">TIME</div>'+days.map(d=>'<div class="head">'+d.toUpperCase()+'</div>').join('');for(const t of data.times){html+='<div class="hour">'+esc(t)+'</div>';for(const d of days){const list=map.get(d+'|'+t)||[];let content=list.length?'':'<span class="empty">—</span>';for(let n=0;n<list.length;n++){const e=list[n],key=d+'|'+t+'|'+n;let subject=e.subject,room=e.room||'',picker='';if(e.options&&e.options.length>1){const raw=Number(localStorage.getItem(prefix+key)||'0');const index=Math.max(0,Math.min(e.options.length-1,raw));subject=e.options[index];room=(e.rooms&&e.rooms[index])||room;picker='<label class="elective-label">ELECTIVE<select class="elective" data-choice-key="'+esc(prefix+key)+'">'+e.options.map((x,i)=>'<option value="'+i+'"'+(i===index?' selected':'')+'>'+esc(x)+'</option>').join('')+'</select></label>'}content+='<div class="event">'+(e.sharedLecture?'<small>SHARED LECTURE</small>':'')+picker+'<strong>'+esc(subject)+'</strong>'+(room?'<div class="room">'+esc(room)+'</div>':'')+'</div>'}html+='<div class="cell">'+content+'</div>'}}grid.innerHTML=html}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 sheet.addEventListener('change',loadSections);section.addEventListener('change',generate);document.querySelector('#generate').addEventListener('click',generate);document.querySelector('#file').addEventListener('change',async e=>{if(!e.target.files[0])return;const f=new FormData();f.append('workbook',e.target.files[0]);status.textContent='Reading workbook…';const r=await fetch('/api/upload',{method:'POST',body:f});if(!r.ok){status.textContent=await r.text();return}await loadSheets()});loadSheets().catch(e=>status.textContent=e.message);
 </script></body></html>`
