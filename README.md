@@ -10,14 +10,10 @@ Requires Go 1.22 or newer.
 go run .
 ```
 
-Open http://localhost:8080. The attached workbook is loaded by default from `data/TIME TABLE JAN_TO MAY_2027.xlsx`. Use **Upload another workbook** to load another `.xlsx` file.
+Open http://localhost:8080. The bundled workbook is loaded from `data/TIME TABLE JAN_TO MAY_2027.xlsx`.
 
-The workbook's class/tut group labels are read from the tutorial headers. Each selection includes the shared parent lecture schedule and its batch-specific timetable column, following the reference project's class-based selection model. A class card shows the course entry and the detail (usually room or instructor) in the row beneath it. When a timetable cell contains slash-separated course alternatives, an Elective selector appears; choosing an option updates that slot and its matching room immediately. Choices are saved in the browser for that sheet and section.
+The workbook's class/tutorial labels are read from its headers. Each selection combines shared lectures with the selected group's batch timetable. Slash-separated course alternatives in that group become elective choices. Practical cells show their course code and lab details; following `LAB` periods repeat the practical entry.
 
 ## GitHub Pages
 
-The browser-only version is deployed at https://neon-electron.github.io/timetable-generator/. Its UI follows the ACMTimeTable group-selection and schedule-page workflow with a distinct design. It supports searchable group selection, shared lectures, worksheet cell editing, elective dropdowns, subject display names, and PNG download. Browser edits are saved locally in that browser.
-
-The Pages UI uses a class-group selection screen followed by a dedicated schedule view, based on the selection-to-schedule flow in [ACMTimeTable](https://github.com/Bhup-GitHUB/ACMTimeTable). Elective choices are presented as dropdowns above the timetable; each choice updates the corresponding schedule slot.
-
-The schedule view uses cell-level editing: click a class or empty slot to edit its course name, code, location, and type. Electives appear as radio choices; matching class variants across lecture and lab slots update together.
+The browser-only version is deployed at https://neon-electron.github.io/timetable-generator/. It supports searchable group selection, shared lectures, click-to-edit timetable cells, subject names, and PNG download. Elective radio choices come from the selected group's workbook entries and update matching lecture and practical slots. Browser edits are saved locally.

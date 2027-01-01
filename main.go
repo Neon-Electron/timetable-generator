@@ -7,11 +7,9 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/xuri/excelize/v2"
 )
@@ -26,10 +24,12 @@ type event struct {
 	Day           string   `json:"day"`
 	Time          string   `json:"time"`
 	Subject       string   `json:"subject"`
+	SubjectName   string   `json:"subjectName,omitempty"`
 	Room          string   `json:"room,omitempty"`
 	Options       []string `json:"options,omitempty"`
 	Rooms         []string `json:"rooms,omitempty"`
 	SharedLecture bool     `json:"sharedLecture,omitempty"`
+	ContinuedLab  bool     `json:"continuedPractical,omitempty"`
 }
 type schedule struct {
 	Sheet   string   `json:"sheet"`
@@ -38,9 +38,8 @@ type schedule struct {
 	Events  []event  `json:"events"`
 }
 
-var bookMu sync.RWMutex
-var currentBook = defaultBook
 var codeLike = regexp.MustCompile(`^[0-9][A-Z0-9 ,/&-]{1,30}$`)
+var courseCode = regexp.MustCompile(`^[A-Z0-9-]+$`)
 var page = template.Must(template.New("page").Parse(indexHTML))
 
 func main() {
@@ -51,17 +50,13 @@ func main() {
 	http.HandleFunc("/api/sheets", sheetsAPI)
 	http.HandleFunc("/api/sections", sectionsAPI)
 	http.HandleFunc("/api/timetable", timetableAPI)
-	http.HandleFunc("/api/upload", uploadAPI)
 	addr := ":8080"
 	log.Printf("Timetable Generator listening at http://localhost%s", addr)
 	log.Fatal(http.ListenAndServe(addr, nil))
 }
 
 func openBook() (*excelize.File, error) {
-	bookMu.RLock()
-	name := currentBook
-	bookMu.RUnlock()
-	return excelize.OpenFile(name)
+	return excelize.OpenFile(defaultBook)
 }
 
 func sheetsAPI(w http.ResponseWriter, r *http.Request) {
@@ -193,6 +188,7 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 	times := make([]string, 14)
 	events := []event{}
 	for day := 0; day < 5; day++ {
+		var previousLab *event
 		for slot := 0; slot < 14; slot++ {
 			ridx := start + day*28 + slot*2
 			if ridx >= len(rows) {
@@ -208,7 +204,22 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 			}
 			ownLecture := lectureCol == col && col <= len(row) && isLectureSubject(clean(row[col-1]))
 			if lesson, ok := lessonAt(rows, ridx, col, dayNames[day], times[slot], ownLecture); ok {
+				rawSubject := ""
+				if col <= len(row) {
+					rawSubject = clean(row[col-1])
+				}
+				if isLabContinuation(rawSubject) && previousLab != nil {
+					lesson.Subject, lesson.SubjectName, lesson.Room = previousLab.Subject, previousLab.SubjectName, previousLab.Room
+					lesson.Options, lesson.Rooms = previousLab.Options, previousLab.Rooms
+					lesson.ContinuedLab = true
+				} else if isPracticalLesson(lesson) {
+					previousLab = &lesson
+				} else {
+					previousLab = nil
+				}
 				events = append(events, lesson)
+			} else {
+				previousLab = nil
 			}
 			if lectureCol > 0 && lectureCol != col && lectureCol <= len(row) {
 				if isLectureSubject(clean(row[lectureCol-1])) {
@@ -222,48 +233,13 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 	jsonOut(w, schedule{Sheet: sheet, Section: r.URL.Query().Get("section"), Times: times, Events: events})
 }
 
-func uploadAPI(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "POST required", 405)
-		return
-	}
-	file, header, err := r.FormFile("workbook")
-	if err != nil {
-		http.Error(w, "select an .xlsx file", 400)
-		return
-	}
-	defer file.Close()
-	if !strings.HasSuffix(strings.ToLower(header.Filename), ".xlsx") {
-		http.Error(w, "please upload an .xlsx workbook", 400)
-		return
-	}
-	tmp := filepath.Join("data", "upload.xlsx")
-	out, err := os.Create(tmp)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	defer out.Close()
-	if _, err := out.ReadFrom(file); err != nil {
-		fail(w, err)
-		return
-	}
-	if err = out.Close(); err != nil {
-		fail(w, err)
-		return
-	}
-	if _, err = excelize.OpenFile(tmp); err != nil {
-		_ = os.Remove(tmp)
-		http.Error(w, "could not read that workbook", 400)
-		return
-	}
-	bookMu.Lock()
-	currentBook = tmp
-	bookMu.Unlock()
-	jsonOut(w, map[string]string{"ok": "true"})
-}
-
 func clean(s string) string { return strings.TrimSpace(strings.ReplaceAll(s, "\n", " · ")) }
+func firstLine(s string) string {
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		return strings.TrimSpace(s[:i])
+	}
+	return strings.TrimSpace(s)
+}
 func isOne(s string) bool {
 	n, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
 	return err == nil && n == 1
@@ -275,13 +251,11 @@ func electiveChoices(s string) []string {
 		if part == "" {
 			continue
 		}
-		if len(part) < 2 {
-			return nil
+		if strings.EqualFold(part, "PAID ELECTIVE") || strings.EqualFold(part, "ELECTIVE") {
+			continue
 		}
-		for _, r := range part {
-			if !((r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '(' || r == ')' || r == ' ') {
-				return nil
-			}
+		if len(part) < 3 || !courseCode.MatchString(strings.ToUpper(part)) || !strings.ContainsAny(part, "0123456789") {
+			return nil
 		}
 		parts = append(parts, part)
 	}
@@ -319,7 +293,7 @@ func findLectureColumn(rows [][]string, section string) int {
 	return bestCol
 }
 func isLectureSubject(s string) bool {
-	for _, part := range strings.Split(s, "/") {
+	for _, part := range strings.Split(firstLine(s), "/") {
 		part = strings.TrimSpace(part)
 		if len(part) > 0 && strings.HasSuffix(strings.ToUpper(part), "L") {
 			return true
@@ -327,11 +301,33 @@ func isLectureSubject(s string) bool {
 	}
 	return false
 }
+func isPracticalLesson(e event) bool {
+	if strings.HasSuffix(strings.ToUpper(strings.TrimSpace(e.Subject)), "P") {
+		return true
+	}
+	for _, option := range e.Options {
+		if strings.HasSuffix(strings.ToUpper(strings.TrimSpace(option)), "P") {
+			return true
+		}
+	}
+	return false
+}
+func isLabContinuation(s string) bool {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if s == "LAB" || strings.HasPrefix(s, "LAB ") || strings.HasPrefix(s, "LAB-") || strings.HasPrefix(s, "LAB(") {
+		return true
+	}
+	return len(s) > 3 && strings.HasPrefix(s, "LAB") && s[3] >= '0' && s[3] <= '9'
+}
 func lessonAt(rows [][]string, row, col int, day, time string, shared bool) (event, bool) {
 	if row >= len(rows) || col < 1 || col > len(rows[row]) {
 		return event{}, false
 	}
-	subject := clean(rows[row][col-1])
+	rawSubject := strings.TrimSpace(rows[row][col-1])
+	if rawSubject == "" {
+		return event{}, false
+	}
+	subject := firstLine(rawSubject)
 	if subject == "" {
 		return event{}, false
 	}
@@ -354,7 +350,14 @@ func lessonAt(rows [][]string, row, col int, day, time string, shared bool) (eve
 			room = rooms[0]
 		}
 	}
-	e := event{Day: day, Time: time, Subject: subject, Room: room, SharedLecture: shared}
+	details := strings.FieldsFunc(rawSubject, func(r rune) bool { return r == '\n' || r == '\r' })
+	var extra []string
+	for _, line := range details[1:] {
+		if value := strings.TrimSpace(line); value != "" && !strings.EqualFold(value, room) {
+			extra = append(extra, value)
+		}
+	}
+	e := event{Day: day, Time: time, Subject: subject, SubjectName: strings.Join(extra, " · "), Room: room, SharedLecture: shared}
 	if len(choices) > 1 {
 		e.Subject = choices[0]
 		e.Options = choices
@@ -369,13 +372,13 @@ func jsonOut(w http.ResponseWriter, v any) {
 func fail(w http.ResponseWriter, err error) { http.Error(w, fmt.Sprint(err), 500) }
 
 const indexHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Timetable Generator</title><style>
-:root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;color:#17202a;background:#f4f6f8}*{box-sizing:border-box}body{margin:0}.wrap{max-width:1120px;margin:0 auto;padding:36px 24px}.top{display:flex;justify-content:space-between;align-items:flex-start;gap:20px}.eyebrow{font-size:12px;letter-spacing:.13em;text-transform:uppercase;color:#556b7e;font-weight:700}h1{margin:7px 0 8px;font-size:34px;letter-spacing:-.04em}.sub{color:#5d6d7e;margin:0}.controls{display:grid;grid-template-columns:1fr 1fr auto;gap:12px;align-items:end;margin:26px 0 22px;padding:18px;background:#fff;border:1px solid #e3e8ec;border-radius:14px;box-shadow:0 8px 24px #1d34400a}label{display:block;font-size:12px;font-weight:700;color:#526271;margin:0 0 6px}select,input,button{font:inherit}select{width:100%;padding:11px 12px;border:1px solid #d6dee5;border-radius:9px;background:#fff;color:#182733}button,.upload label{border:0;background:#147d70;color:white;font-weight:700;padding:11px 16px;border-radius:9px;cursor:pointer}.upload{display:inline-flex;align-items:center;gap:9px;font-size:13px;color:#536474}.upload input{display:none}.status{min-height:24px;color:#a14d21;font-size:13px}.board{overflow:auto;background:#fff;border:1px solid #e1e7eb;border-radius:14px;box-shadow:0 8px 24px #1d34400a}.grid{min-width:820px;display:grid;grid-template-columns:90px repeat(5,minmax(142px,1fr))}.grid>div{padding:10px;border-right:1px solid #edf0f2;border-bottom:1px solid #edf0f2}.head{font-size:12px;font-weight:800;color:#43596b;background:#f8fafb}.hour{font-size:12px;font-weight:700;color:#5c6d7b;display:flex;align-items:center}.cell{min-height:74px}.event{border-radius:9px;background:#e6f4f1;border-left:3px solid #168779;padding:8px 9px;font-size:12px;line-height:1.35}.event strong{display:block;font-size:13px;color:#15564f}.elective-label{margin:0 0 5px;font-size:9px;letter-spacing:.08em;color:#287267}.elective{font-size:11px;padding:4px 5px;margin-top:3px;border-color:#b6d9d2}.room{margin-top:4px;color:#5d746f}.empty{color:#b2bcc3}.foot{margin-top:12px;color:#748391;font-size:12px}@media(max-width:700px){.wrap{padding:22px 14px}.top{display:block}h1{font-size:28px}.controls{grid-template-columns:1fr}.upload{margin-top:4px}}
-</style></head><body><main class="wrap"><div class="top"><div><div class="eyebrow">JAN — MAY 2027</div><h1>Timetable Generator</h1><p class="sub">Choose a sheet and class group. Each schedule includes shared lectures and group classes.</p></div><div class="upload"><label for="file">Upload another workbook</label><input id="file" type="file" accept=".xlsx"></div></div><section class="controls"><div><label for="sheet">TIMETABLE</label><select id="sheet"></select></div><div><label for="section">CLASS / TUTORIAL GROUP</label><select id="section"></select></div><button id="generate">Show schedule</button></section><div class="status" id="status"></div><section class="board"><div class="grid" id="grid"></div></section><p class="foot">Select a class/tutorial code from the workbook header. Shared lecture periods appear with the group’s batch classes. Where the workbook lists course alternatives, choose one in the class card and the slot updates immediately.</p></main><script>
+:root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;color:#17202a;background:#f4f6f8}*{box-sizing:border-box}body{margin:0}.wrap{max-width:1120px;margin:0 auto;padding:36px 24px}.top{display:flex;justify-content:space-between;align-items:flex-start;gap:20px}.eyebrow{font-size:12px;letter-spacing:.13em;text-transform:uppercase;color:#556b7e;font-weight:700}h1{margin:7px 0 8px;font-size:34px;letter-spacing:-.04em}.sub{color:#5d6d7e;margin:0}.controls{display:grid;grid-template-columns:1fr 1fr auto;gap:12px;align-items:end;margin:26px 0 22px;padding:18px;background:#fff;border:1px solid #e3e8ec;border-radius:14px;box-shadow:0 8px 24px #1d34400a}label{display:block;font-size:12px;font-weight:700;color:#526271;margin:0 0 6px}select,input,button{font:inherit}select{width:100%;padding:11px 12px;border:1px solid #d6dee5;border-radius:9px;background:#fff;color:#182733}button{border:0;background:#147d70;color:white;font-weight:700;padding:11px 16px;border-radius:9px;cursor:pointer}.status{min-height:24px;color:#a14d21;font-size:13px}.board{overflow:auto;background:#fff;border:1px solid #e1e7eb;border-radius:14px;box-shadow:0 8px 24px #1d34400a}.grid{min-width:820px;display:grid;grid-template-columns:90px repeat(5,minmax(142px,1fr))}.grid>div{padding:10px;border-right:1px solid #edf0f2;border-bottom:1px solid #edf0f2}.head{font-size:12px;font-weight:800;color:#43596b;background:#f8fafb}.hour{font-size:12px;font-weight:700;color:#5c6d7b;display:flex;align-items:center}.cell{min-height:74px}.event{border-radius:9px;background:#e6f4f1;border-left:3px solid #168779;padding:8px 9px;font-size:12px;line-height:1.35}.event strong{display:block;font-size:13px;color:#15564f}.elective-label{margin:0 0 5px;font-size:9px;letter-spacing:.08em;color:#287267}.elective{font-size:11px;padding:4px 5px;margin-top:3px;border-color:#b6d9d2}.room{margin-top:4px;color:#5d746f}.empty{color:#b2bcc3}.foot{margin-top:12px;color:#748391;font-size:12px}@media(max-width:700px){.wrap{padding:22px 14px}.top{display:block}h1{font-size:28px}.controls{grid-template-columns:1fr}}
+</style></head><body><main class="wrap"><div class="top"><div><div class="eyebrow">JAN — MAY 2027</div><h1>Timetable Generator</h1><p class="sub">Choose a sheet and class group. Each schedule includes shared lectures and group classes.</p></div></div><section class="controls"><div><label for="sheet">TIMETABLE</label><select id="sheet"></select></div><div><label for="section">CLASS / TUTORIAL GROUP</label><select id="section"></select></div><button id="generate">Show schedule</button></section><div class="status" id="status"></div><section class="board"><div class="grid" id="grid"></div></section><p class="foot">Select a class/tutorial code from the workbook header. Shared lecture periods appear with the group’s batch classes. Where the workbook lists course alternatives, choose one in the class card and the slot updates immediately.</p></main><script>
 const sheet=document.querySelector('#sheet'),section=document.querySelector('#section'),grid=document.querySelector('#grid'),status=document.querySelector('#status');let sections=[],lastData=null;
 async function loadSheets(){const r=await fetch('/api/sheets');if(!r.ok)throw new Error(await r.text());const names=await r.json();sheet.innerHTML=names.map(n=>'<option>'+esc(n)+'</option>').join('');await loadSections()}
 async function loadSections(){const r=await fetch('/api/sections?sheet='+encodeURIComponent(sheet.value));sections=await r.json();section.innerHTML=sections.map((x,i)=>'<option value="'+i+'">'+esc(x.label)+' — column '+x.col+'</option>').join('');if(!sections.length)status.textContent='No section headers found on this sheet.';else{status.textContent='';await generate()}}
 async function generate(){if(!sections.length)return;const s=sections[+section.value]||sections[0];const r=await fetch('/api/timetable?sheet='+encodeURIComponent(sheet.value)+'&section='+encodeURIComponent(s.label)+'&col='+s.col);if(!r.ok){status.textContent=await r.text();return}render(await r.json())}
-function render(data){lastData=data;const days=['Monday','Tuesday','Wednesday','Thursday','Friday'];const map=new Map();for(const e of data.events){const key=e.day+'|'+e.time;if(!map.has(key))map.set(key,[]);map.get(key).push(e)}const prefix='tt-elective:'+data.sheet+':'+data.section+':';let html='<div class="head">TIME</div>'+days.map(d=>'<div class="head">'+d.toUpperCase()+'</div>').join('');for(const t of data.times){html+='<div class="hour">'+esc(t)+'</div>';for(const d of days){const list=map.get(d+'|'+t)||[];let content=list.length?'':'<span class="empty">—</span>';for(let n=0;n<list.length;n++){const e=list[n],key=d+'|'+t+'|'+n;let subject=e.subject,room=e.room||'',picker='';if(e.options&&e.options.length>1){const raw=Number(localStorage.getItem(prefix+key)||'0');const index=Math.max(0,Math.min(e.options.length-1,raw));subject=e.options[index];room=(e.rooms&&e.rooms[index])||room;picker='<label class="elective-label">ELECTIVE<select class="elective" data-choice-key="'+esc(prefix+key)+'">'+e.options.map((x,i)=>'<option value="'+i+'"'+(i===index?' selected':'')+'>'+esc(x)+'</option>').join('')+'</select></label>'}content+='<div class="event">'+(e.sharedLecture?'<small>SHARED LECTURE</small>':'')+picker+'<strong>'+esc(subject)+'</strong>'+(room?'<div class="room">'+esc(room)+'</div>':'')+'</div>'}html+='<div class="cell">'+content+'</div>'}}grid.innerHTML=html}
+function render(data){lastData=data;const days=['Monday','Tuesday','Wednesday','Thursday','Friday'];const map=new Map();for(const e of data.events){const key=e.day+'|'+e.time;if(!map.has(key))map.set(key,[]);map.get(key).push(e)}const prefix='tt-elective:'+data.sheet+':'+data.section+':';let html='<div class="head">TIME</div>'+days.map(d=>'<div class="head">'+d.toUpperCase()+'</div>').join('');for(const t of data.times){html+='<div class="hour">'+esc(t)+'</div>';for(const d of days){const list=map.get(d+'|'+t)||[];let content=list.length?'':'<span class="empty">—</span>';for(let n=0;n<list.length;n++){const e=list[n],key=d+'|'+t+'|'+n;let subject=e.subject,room=e.room||'',picker='';if(e.options&&e.options.length>1){const raw=Number(localStorage.getItem(prefix+key)||'0');const index=Math.max(0,Math.min(e.options.length-1,raw));subject=e.options[index];room=(e.rooms&&e.rooms[index])||room;picker='<label class="elective-label">ELECTIVE<select class="elective" data-choice-key="'+esc(prefix+key)+'">'+e.options.map((x,i)=>'<option value="'+i+'"'+(i===index?' selected':'')+'>'+esc(x)+'</option>').join('')+'</select></label>'}content+='<div class="event">'+(e.sharedLecture?'<small>SHARED LECTURE</small>':'')+picker+'<strong>'+esc(e.subjectName||subject)+'</strong>'+(e.subjectName?'<div class="room">'+esc(subject)+'</div>':'')+(room?'<div class="room">'+esc(room)+'</div>':'')+'</div>'}html+='<div class="cell">'+content+'</div>'}}grid.innerHTML=html}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-sheet.addEventListener('change',loadSections);section.addEventListener('change',generate);document.querySelector('#generate').addEventListener('click',generate);document.querySelector('#file').addEventListener('change',async e=>{if(!e.target.files[0])return;const f=new FormData();f.append('workbook',e.target.files[0]);status.textContent='Reading workbook…';const r=await fetch('/api/upload',{method:'POST',body:f});if(!r.ok){status.textContent=await r.text();return}await loadSheets()});loadSheets().catch(e=>status.textContent=e.message);
+sheet.addEventListener('change',loadSections);section.addEventListener('change',generate);document.querySelector('#generate').addEventListener('click',generate);loadSheets().catch(e=>status.textContent=e.message);
 </script></body></html>`
