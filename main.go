@@ -26,6 +26,11 @@ type mergeRange struct {
 	startCol int
 	endCol   int
 }
+type slotLayout struct {
+	headerRow int
+	serialCol int
+	timeCol   int
+}
 type event struct {
 	Day           string   `json:"day"`
 	Time          string   `json:"time"`
@@ -182,12 +187,18 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The workbook stores each lesson and its room/teacher details on adjacent rows.
-	// A slot row has a serial number in column B and its start time in column D (C in PG).
+	// Slot columns vary by sheet, so locate the serial and time columns from their headers.
+	layout, ok := findSlotLayout(rows)
+	if !ok {
+		http.Error(w, "could not find timetable serial and time columns", 400)
+		return
+	}
 	dayNames := []string{"Monday", "Tuesday", "Wednesday", "Thursday", "Friday"}
 	lectureCol := findLectureColumn(rows, r.URL.Query().Get("section"))
 	start := -1
-	for i, row := range rows {
-		if len(row) > 1 && isOne(row[1]) {
+	for i := layout.headerRow + 1; i < len(rows); i++ {
+		row := rows[i]
+		if layout.serialCol < len(row) && isOne(row[layout.serialCol]) {
 			start = i
 			break
 		}
@@ -208,12 +219,8 @@ func timetableAPI(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			row := rows[ridx]
-			timeCol := 4
-			if strings.Contains(strings.ToUpper(sheet), "PG") {
-				timeCol = 3
-			}
-			if day == 0 && timeCol <= len(row) {
-				times[slot] = clean(row[timeCol-1])
+			if day == 0 && layout.timeCol < len(row) {
+				times[slot] = clean(row[layout.timeCol])
 			}
 			rawSubject := ""
 			if col <= len(row) {
@@ -361,6 +368,38 @@ func tutorialColumns(rows [][]string, label string, selectedCol, lectureCol int)
 		}
 	}
 	return cols
+}
+func findSlotLayout(rows [][]string) (slotLayout, bool) {
+	for r, row := range rows {
+		serialCol, timeCol := -1, -1
+		for c, value := range row {
+			header := strings.ToUpper(strings.Join(strings.Fields(value), " "))
+			switch header {
+			case "SR.NO", "SR NO", "SRNO":
+				serialCol = c
+			case "HOUR", "HOURS":
+				timeCol = c
+			}
+		}
+		if timeCol >= 0 && serialCol < 0 {
+			lastRow := r + 5
+			if lastRow > len(rows) {
+				lastRow = len(rows)
+			}
+			for slotRow := r + 1; slotRow < lastRow && serialCol < 0; slotRow++ {
+				for c := 0; c < timeCol && c < len(rows[slotRow]); c++ {
+					if isOne(rows[slotRow][c]) {
+						serialCol = c
+						break
+					}
+				}
+			}
+		}
+		if serialCol >= 0 && timeCol >= 0 {
+			return slotLayout{headerRow: r, serialCol: serialCol, timeCol: timeCol}, true
+		}
+	}
+	return slotLayout{}, false
 }
 func worksheetMergeRanges(f *excelize.File, sheet string) ([]mergeRange, error) {
 	cells, err := f.GetMergeCells(sheet)
